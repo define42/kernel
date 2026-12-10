@@ -110,7 +110,11 @@ fn main() {
     );
     // A predictable path next to the kernel ELF makes debugging the separate
     // executable easy; the kernel embeds the exact OUT_DIR artifact below.
-    let profile = output.ancestors().nth(3).expect("Cargo profile directory");
+    let profile = output
+        .ancestors()
+        .find(|path| path.file_name().is_some_and(|name| name == "build"))
+        .and_then(|build| build.parent())
+        .expect("Cargo profile directory above the build-script outputs");
     std::fs::copy(output.join("webserver.elf"), profile.join("webserver.elf"))
         .expect("copy userspace ELF beside kernel");
     if env::var_os("CARGO_FEATURE_USERSPACE_TEST").is_some() {

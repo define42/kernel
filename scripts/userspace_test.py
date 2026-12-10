@@ -55,7 +55,6 @@ def main() -> int:
         "-serial", "stdio",
         "-monitor", "none",
         "-no-reboot",
-        "-no-shutdown",
         "-device", "e1000,netdev=net0",
         "-netdev", "user,id=net0,restrict=on",
         "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",

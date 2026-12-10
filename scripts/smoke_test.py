@@ -45,7 +45,6 @@ def main() -> int:
         "-serial", "stdio",
         "-monitor", "none",
         "-no-reboot",
-        "-no-shutdown",
         "-nic", "none",
         "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
     ]

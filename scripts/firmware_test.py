@@ -29,14 +29,14 @@ def main() -> None:
         command = [
             args.qemu, "-machine", "q35", "-accel", "tcg", "-cpu", "max,vendor=GenuineIntel",
             "-m", "256M", "-smp", "1", "-display", "none", "-serial", "stdio",
-            "-monitor", "none", "-no-reboot", "-no-shutdown", "-nic", "none",
+            "-monitor", "none", "-no-reboot", "-nic", "none",
             "-drive", f"if=pflash,format=raw,readonly=on,file={args.code}",
             "-drive", f"if=pflash,format=raw,file={variables}",
             "-cdrom", str(args.image), "-boot", "d",
             "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
         ]
         if args.hardware_refusal:
-            command += ["-device", "intel-iommu,intremap=on", "-device", "e1000,netdev=net0",
+            command += ["-no-shutdown", "-device", "intel-iommu,intremap=on", "-device", "e1000,netdev=net0",
                         "-netdev", "user,id=net0"]
             serial = Path(directory) / "serial.log"
             stderr = Path(directory) / "stderr.log"
