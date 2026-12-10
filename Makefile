@@ -43,12 +43,8 @@ setup:
 
 # Let Cargo track source changes, including the linker script via build.rs.
 kernel:
-	$(CARGO) build --release --target $(TARGET) --target-dir target
-	@mkdir -p build
+	$(PYTHON) scripts/build_kernel.py build $(CARGO) build --release --target $(TARGET) --target-dir target
 	$(OBJCOPY) -O binary $(KERNEL_ELF) $(KERNEL_BIN)
-	cp target/$(TARGET)/release/webserver.elf build/webserver.elf
-	cp target/$(TARGET)/release/netd.elf build/netd.elf
-	cp target/$(TARGET)/release/nic-driver.elf build/nic-driver.elf
 
 # Serial console in this terminal; Ctrl-a x exits QEMU.
 run: kernel
@@ -209,10 +205,8 @@ $(foreach setting,KERNEL_IPV4 KERNEL_PREFIX KERNEL_GATEWAY KERNEL_ECHO,$(if $(fi
 .PHONY: baremetal baremetal-iso
 baremetal:
 	@test -n "$(KERNEL_IPV4)" -a -n "$(KERNEL_PREFIX)" -a -n "$(KERNEL_GATEWAY)" -a "$(KERNEL_ECHO)" = 0 || { echo 'Set KERNEL_IPV4, KERNEL_PREFIX, KERNEL_GATEWAY (or none), and KERNEL_ECHO=0'; exit 1; }
-	$(CARGO) build --locked --release --features baremetal --target $(TARGET) --target-dir target/baremetal
-	@mkdir -p build/baremetal
+	$(PYTHON) scripts/build_kernel.py build/baremetal $(CARGO) build --locked --release --features baremetal --target $(TARGET) --target-dir target/baremetal
 	$(OBJCOPY) -O binary target/baremetal/$(TARGET)/release/kernel build/baremetal/kernel.bin
-	cp target/baremetal/$(TARGET)/release/webserver.elf target/baremetal/$(TARGET)/release/netd.elf target/baremetal/$(TARGET)/release/nic-driver.elf build/baremetal/
 
 baremetal-iso: baremetal
 	$(PYTHON) scripts/make_iso.py build/baremetal/kernel.bin build/baremetal/kernel.iso --grub-mkrescue "$(GRUB_MKRESCUE)" --grub-file "$(GRUB_FILE)"

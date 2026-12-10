@@ -108,8 +108,8 @@ fn main() {
             .success(),
         "userspace executable failed to build"
     );
-    // A predictable path next to the kernel ELF makes debugging the separate
-    // executable easy; the kernel embeds the exact OUT_DIR artifact below.
+    // Keep debugger copies for plain Cargo builds with the default layout.
+    // Make packages the exact OUT_DIR artifacts even with a separate build-dir.
     let profile = output
         .ancestors()
         .find(|path| path.file_name().is_some_and(|name| name == "build"))
@@ -172,6 +172,8 @@ fn main() {
         .arg(root.join("userspace/services/Cargo.toml"))
         .arg("--target-dir")
         .arg(&service_target)
+        // A shared build-dir may already be locked by the parent Cargo process.
+        .env("CARGO_BUILD_BUILD_DIR", &service_target)
         .env("CARGO_ENCODED_RUSTFLAGS", flags.join("\x1f"))
         .status()
         .expect("build userspace networking service");

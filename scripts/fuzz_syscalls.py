@@ -20,7 +20,7 @@ def main():
     directory.mkdir(parents=True)
     command = [args.qemu, "-machine", "q35", "-device", "intel-iommu,intremap=off", "-accel", "tcg", "-cpu", "max,-apic", "-m", "128M",
                "-smp", "1", "-kernel", str(args.kernel), "-display", "none", "-monitor", "none",
-               "-serial", "stdio", "-no-reboot", "-no-shutdown", "-device", "e1000,netdev=net0",
+               "-serial", "stdio", "-no-reboot", "-device", "e1000,netdev=net0",
                "-netdev", "user,id=net0,restrict=on", "-device", "isa-debug-exit,iobase=0xf4,iosize=4"]
     started = time.monotonic()
     passed = False
