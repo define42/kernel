@@ -90,7 +90,8 @@ impl Connection {
     }
 
     pub fn poll(&mut self, socket: &mut Socket, now_millis: i64) {
-        if !socket.is_open() {
+        let state = socket.state();
+        if matches!(state, State::Closed | State::TimeWait) {
             // TIME-WAIT has no outstanding response data. smoltcp permits
             // listening here, avoiding a minute-long pause between clients.
             *self = Self::new();
@@ -99,11 +100,14 @@ impl Connection {
             let _ = socket.listen(PORT);
             return;
         }
-        if socket.is_listening() {
+        if matches!(state, State::Listen | State::SynReceived) {
+            // A canceled passive handshake can go directly back to Listen.
+            // The request deadline belongs to the established connection.
+            self.started = None;
             return;
         }
-        let started = *self.started.get_or_insert(now_millis);
         if matches!(self.phase, Phase::Reading) {
+            let started = *self.started.get_or_insert(now_millis);
             // Absolute deadline: a client trickling bytes cannot hold a slot.
             if now_millis.saturating_sub(started) >= REQUEST_TIMEOUT_MS {
                 socket.abort();

@@ -414,6 +414,7 @@ fn configured_status() -> Status {
         mac: Some(0x5634_1200_5452),
         bdf: Some((0, 2, 0)),
         link_up: Some(true),
+        teardown: None,
     }
 }
 
@@ -471,6 +472,27 @@ fn nic_show_reads_one_complete_snapshot_without_requesting_a_change() {
         assert!(output.contains(&format!("NIC: {label}\r\nIPv4: 10.0.2.15/24\r\nGateway: 10.0.2.2\r\nEcho: on\r\nMAC: 52:54:00:12:34:56\r\nPCI: 0000:00:02.0\r\nLink: up\r\n")));
         assert!(output.contains("Interface: eth0\r\n"));
         assert!(output.ends_with("kernel> "));
+    }
+    status.teardown = Some(nic::Teardown {
+        revoke_failed: true,
+        reset_failed: true,
+        ..Default::default()
+    });
+    for (confirmed, label) in [(false, "unconfirmed"), (true, "confirmed")] {
+        status.teardown.as_mut().unwrap().confirmed = confirmed;
+        console.output.clear();
+        assert_eq!(
+            command_status(&mut shell, &mut console, status, b"nic show\r"),
+            None
+        );
+        let output = String::from_utf8(console.output.clone()).unwrap();
+        assert!(output.contains(&format!("Hardware teardown: {label}\r\n")));
+        assert!(
+            output.contains(
+                "Teardown failure: device reset\r\nTeardown failure: VT-d revocation\r\n"
+            )
+        );
+        assert!(!output.contains("Teardown failure: bus-master"));
     }
     assert_eq!(
         pci::reads(),

@@ -90,14 +90,6 @@ impl Socket {
         }
     }
 
-    pub fn is_open(&self) -> bool {
-        !matches!(self.state(), State::Closed | State::TimeWait)
-    }
-
-    pub fn is_listening(&self) -> bool {
-        self.state() == State::Listen
-    }
-
     pub fn can_recv(&self) -> bool {
         self.snapshot() & abi::CAN_RECV != 0
     }

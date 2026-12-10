@@ -16,7 +16,7 @@ from network_test import (check_process, positive_timeout, remaining, show_logs,
                           stop_qemu)
 
 
-USERSPACE_MARKER = b"Userspace web server: CPL=3"
+USERSPACE_MARKER = b"[eth0 web] Userspace web server: CPL=3"
 READY_MARKER = b"HTTP listening on port 80"
 MAX_RESPONSE = 65536
 REQUEST = b"GET /healthz HTTP/1.1\r\nHost: kernel\r\n\r\n"

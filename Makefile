@@ -195,6 +195,7 @@ iso: kernel
 	$(PYTHON) scripts/make_iso.py $(KERNEL_BIN) build/kernel.iso --grub-mkrescue "$(GRUB_MKRESCUE)" --grub-file "$(GRUB_FILE)"
 
 test-firmware: test-boot
+	$(PYTHON) -m unittest discover -s tests -p test_make_iso.py
 	$(PYTHON) scripts/make_iso.py $(TEST_BIN) build/test/kernel.iso --grub-mkrescue "$(GRUB_MKRESCUE)" --grub-file "$(GRUB_FILE)"
 	$(PYTHON) scripts/firmware_test.py "$(QEMU)" build/test/kernel.iso --code "$(OVMF_CODE)" --vars "$(OVMF_VARS)"
 
@@ -226,9 +227,9 @@ test-apic:
 
 # Install cargo-audit separately; this target never suppresses advisories.
 audit:
-	$(CARGO) audit --file Cargo.lock
-	$(CARGO) audit --file userspace/services/Cargo.lock
-	$(CARGO) audit --file tests/host/Cargo.lock
+	$(CARGO) audit --deny unsound --file Cargo.lock
+	$(CARGO) audit --deny unsound --file userspace/services/Cargo.lock
+	$(CARGO) audit --deny unsound --file tests/host/Cargo.lock
 
 .PHONY: test-interrupt-remapping
 test-interrupt-remapping:

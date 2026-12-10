@@ -294,6 +294,24 @@ impl Shell {
                         } else {
                             self.output.write_str("Interface: none\r\n").ok();
                         }
+                        if let Some(teardown) = status.teardown {
+                            let outcome = if teardown.confirmed {
+                                "confirmed"
+                            } else {
+                                "unconfirmed"
+                            };
+                            write!(self.output, "Hardware teardown: {outcome}\r\n").ok();
+                            for (failed, stage) in [
+                                (teardown.disable_failed, "bus-master disable"),
+                                (teardown.reset_failed, "device reset"),
+                                (teardown.revoke_failed, "VT-d revocation"),
+                                (teardown.readback_failed, "bus-master readback"),
+                            ] {
+                                if failed {
+                                    write!(self.output, "Teardown failure: {stage}\r\n").ok();
+                                }
+                            }
+                        }
                     }
                     Ok(Command::List) => {
                         self.output.write_str("NIC interfaces:\r\n").ok();

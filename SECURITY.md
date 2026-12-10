@@ -23,6 +23,8 @@ parser; it validates every requested interface and merged configuration before
 changing any device. Invalid batches leave all settings unchanged. Hardware
 teardown failures retain the previous settings and quarantine affected interfaces;
 shared remapping failures still quarantine all interfaces. Configuration is volatile.
+`nic show` on a quarantined interface reports whether the last hardware teardown
+completed and which stages have failed since its last successful configuration.
 `PCI` selects only an already isolated, inventoried adapter; if `Interface` is also
 provided, both identities must agree. It cannot rebind devices or change PCI
 addresses. MAC changes are validated and applied through the existing stopped
@@ -65,10 +67,10 @@ The added random-byte syscall validates at most 256 writable bytes and leaves
 the destination unchanged if hardware entropy is unavailable. HashMap seeding
 aborts on that error; there is no weak fallback. Standard-output writes validate
 at most 512 readable input bytes and share the existing per-service log budget
-and bounded console queue. Partial writes and `WouldBlock` expose backpressure;
-terminal newline conversion and fragment framing still apply. Service output
-is untrusted terminal text, not authenticated administration. These calls do not
-allow services to read serial commands or bypass console configuration checks.
+and bounded console queue. Partial writes and `WouldBlock` expose backpressure.
+The kernel labels service output and escapes terminal control bytes before
+displaying it on the administrative console. Serial command input remains
+exclusive to the kernel.
 
 An attributed NIC DMA fault stops and restarts only that interface's services;
 its recovery preserves peer fault records. Fault overflow, an unknown requester,
@@ -109,8 +111,9 @@ proxy, requests to an interface share its source-IP quota.
 
 ## Validation and dependencies
 
-`make audit` checks the three normal-build lockfiles against RustSec; install the audit tool
-separately, for example `cargo install cargo-audit --version 0.22.2 --locked`
+`make audit` checks the three normal-build lockfiles against RustSec and fails on
+vulnerabilities and unsoundness warnings. Install the audit tool separately with
+`cargo install cargo-audit --version 0.22.2 --locked`
 from outside this checkout, so its bare-metal Cargo target is not inherited.
 Do not ignore a finding solely because services run in ring 3. Record the exact
 commit, toolchain, image hashes, advisory database revision and test artifacts

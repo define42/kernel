@@ -338,7 +338,7 @@ def normal_checks(args, root, deadline):
                 if not stop.is_set():
                     failures.append(error)
                 return
-            stop.wait(0.05)
+            stop.wait(0.1)  # Stay below the per-source 16/s SYN allowance.
 
     try:
         health(http, deadline, process, timeout=10)  # First slirp connection can take longer.

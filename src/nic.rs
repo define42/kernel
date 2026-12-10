@@ -55,6 +55,16 @@ pub struct Interface {
     pub enabled: bool,
 }
 
+/// Keep the latest teardown outcome and any failed stages for this assignment.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Teardown {
+    pub confirmed: bool,
+    pub disable_failed: bool,
+    pub reset_failed: bool,
+    pub revoke_failed: bool,
+    pub readback_failed: bool,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Status {
     pub selected: Option<usize>,
@@ -64,6 +74,7 @@ pub struct Status {
     pub mac: Option<u64>,
     pub bdf: Option<(u8, u8, u8)>,
     pub link_up: Option<bool>,
+    pub teardown: Option<Teardown>,
 }
 impl Status {
     pub const fn unavailable() -> Self {
@@ -75,6 +86,7 @@ impl Status {
             mac: None,
             bdf: None,
             link_up: None,
+            teardown: None,
         }
     }
 }

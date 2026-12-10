@@ -17,6 +17,7 @@ use crate::{arch, syscall};
 
 const FRAME_SIZE: usize = MAX_FRAME_SIZE; // Includes the 14-byte Ethernet header.
 const SOCKET_BUFFER_SIZE: usize = 16 * 1024;
+pub(super) const LOCAL_ADDRESS: Ipv4Address = Ipv4Address::new(10, 0, 2, 15);
 const ECHO_PORT: u16 = 1234;
 const HTTP_CONNECTIONS: usize = abi::SOCKET_COUNT;
 const USER_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/webserver.elf"));
@@ -138,7 +139,7 @@ pub fn run(console: &mut Console) -> ! {
     let mut device = EthernetDevice {
         nic,
         receive_buffer: [0; FRAME_SIZE],
-        guard: crate::abuse::Guard::new(),
+        guard: crate::abuse::Guard::for_address(LOCAL_ADDRESS),
         pending_receive: None,
     };
     let mut config = Config::new(mac.into());
@@ -153,7 +154,7 @@ pub fn run(console: &mut Console) -> ! {
     );
     interface.update_ip_addrs(|addresses| {
         addresses
-            .push(IpCidr::new(IpAddress::v4(10, 0, 2, 15), 24))
+            .push(IpCidr::new(IpAddress::Ipv4(LOCAL_ADDRESS), 24))
             .unwrap();
     });
     interface
@@ -301,7 +302,7 @@ fn run_process(
             if suspended[index] {
                 sockets
                     .get_mut::<tcp::Socket>(*handle)
-                    .listen(abi::HTTP_PORT)
+                    .listen(crate::abuse::http_endpoint(LOCAL_ADDRESS))
                     .unwrap();
             }
         }

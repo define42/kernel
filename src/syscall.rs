@@ -1,10 +1,14 @@
 //! Checked, nonblocking socket calls. No user pointer becomes a Rust reference.
 
-use core::fmt::Write;
 use smoltcp::iface::{SocketHandle, SocketSet};
 use smoltcp::socket::tcp;
 
-use crate::{abi, console::Console, time::Clock, userspace::Process};
+use crate::{
+    abi,
+    console::{Console, Source},
+    time::Clock,
+    userspace::Process,
+};
 
 #[path = "entropy.rs"]
 mod entropy;
@@ -22,6 +26,10 @@ pub fn dispatch(
     clock: &Clock,
     console: &mut Console,
 ) -> Action {
+    let source = Source {
+        interface: 0,
+        role: "web",
+    };
     let context = process.context;
     assert_eq!(context.cs & 3, 3, "system call must originate in ring 3");
     let (number, a, b, c) = (context.rax, context.rdi, context.rsi, context.rdx);
@@ -50,7 +58,7 @@ pub fn dispatch(
                 if process.copy_from_user(b, bytes).is_err() {
                     abi::EFAULT
                 } else {
-                    match console.write_user_bytes(bytes) {
+                    match console.write_user_bytes(source, bytes) {
                         Ok(0) => abi::EAGAIN,
                         Ok(count) => count as i64,
                         Err(()) => abi::EIO,
@@ -67,8 +75,11 @@ pub fn dispatch(
                 if process.copy_from_user(a, bytes).is_err() {
                     abi::EFAULT
                 } else if let Ok(message) = core::str::from_utf8(bytes) {
-                    console.write_str(message).ok();
-                    b as i64
+                    match console.write_user_text(source, message) {
+                        Ok(0) if b != 0 => abi::EAGAIN,
+                        Ok(count) => count as i64,
+                        Err(()) => abi::EIO,
+                    }
                 } else {
                     abi::EINVAL
                 }
@@ -112,7 +123,10 @@ pub fn dispatch(
                     abi::SYS_LISTEN => {
                         if b != abi::HTTP_PORT as u64 {
                             abi::EACCES
-                        } else if socket.listen(abi::HTTP_PORT).is_ok() {
+                        } else if socket
+                            .listen(crate::abuse::http_endpoint(crate::net::LOCAL_ADDRESS))
+                            .is_ok()
+                        {
                             0
                         } else {
                             abi::EINVAL

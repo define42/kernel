@@ -65,8 +65,8 @@ pub const SYS_RANDOM_BYTES: u64 = 21;
 pub const MAX_RANDOM_BYTES: usize = 256;
 /// All services: write up to MAX_LOG bytes to stdout (fd 1) or stderr (fd 2).
 /// Arguments are (fd, pointer, length); returns the accepted input byte count.
-/// Raw bytes are preserved, with terminal LF -> CRLF and visible fragment
-/// boundaries for bounded shell fairness. EAGAIN means nothing was accepted.
+/// The console labels service output and escapes terminal control bytes.
+/// EAGAIN means nothing was accepted.
 pub const SYS_WRITE: u64 = 22;
 pub const NET_CONFIG_SIZE: usize = 16;
 /// Physical kernel text used only by privilege/DMA regression probes.

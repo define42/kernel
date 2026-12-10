@@ -6,7 +6,8 @@
 use smoltcp::iface::{SocketHandle, SocketSet};
 use smoltcp::socket::tcp;
 use smoltcp::wire::{
-    EthernetFrame, EthernetProtocol, IpAddress, IpProtocol, Ipv4Address, Ipv4Packet, TcpPacket,
+    EthernetFrame, EthernetProtocol, IpAddress, IpListenEndpoint, IpProtocol, Ipv4Address,
+    Ipv4Packet, TcpPacket,
 };
 
 const SLOTS: usize = 4;
@@ -22,6 +23,11 @@ const LIFETIME_MS: i64 = 15_000;
 const HTTP_PORT: u16 = 80;
 #[cfg(test)]
 const LOCAL_IP: IpAddress = IpAddress::Ipv4(Ipv4Address::new(10, 0, 2, 15));
+
+/// HTTP listeners accept connections only on the address covered by admission.
+pub fn http_endpoint(address: Ipv4Address) -> IpListenEndpoint {
+    (address, HTTP_PORT).into()
+}
 
 #[derive(Clone, Copy)]
 struct Bucket {
@@ -315,6 +321,23 @@ mod tests {
     }
 
     #[test]
+    fn listening_and_rearming_use_the_configured_unicast_address() {
+        let address = Ipv4Address::new(192, 0, 2, 15);
+        let mut rx = [0; 128];
+        let mut tx = [0; 128];
+        let mut socket = tcp::Socket::new(
+            tcp::SocketBuffer::new(&mut rx[..]),
+            tcp::SocketBuffer::new(&mut tx[..]),
+        );
+        for _ in 0..2 {
+            socket.listen(http_endpoint(address)).unwrap();
+            assert_eq!(socket.listen_endpoint().addr, Some(address.into()));
+            assert_eq!(socket.listen_endpoint().port, HTTP_PORT);
+            socket.abort();
+        }
+    }
+
+    #[test]
     fn configured_address_preserves_admission_and_existing_tuple_priority() {
         let destination = Ipv4Address::new(203, 0, 113, 10);
         let mut guard = Guard::for_address(destination);
@@ -465,6 +488,7 @@ mod tests {
             }
         }
 
+        let endpoint = http_endpoint(Ipv4Address::new(10, 0, 2, 15));
         let mut device = Device(None);
         let config = Config::new(EthernetAddress([2, 0, 0, 0, 0, 15]).into());
         let mut interface = Interface::new(config, &mut device, Instant::from_millis(0));
@@ -484,7 +508,7 @@ mod tests {
         }
         sockets
             .get_mut::<tcp::Socket>(handles[1])
-            .listen(HTTP_PORT)
+            .listen(endpoint)
             .unwrap();
         let frame = syn(2, 12_345);
         device.0 = Some(frame);
@@ -496,7 +520,7 @@ mod tests {
         for index in [0, 2, 3] {
             sockets
                 .get_mut::<tcp::Socket>(handles[index])
-                .listen(HTTP_PORT)
+                .listen(endpoint)
                 .unwrap();
         }
 
@@ -511,7 +535,7 @@ mod tests {
         sockets.get_mut::<tcp::Socket>(handles[0]).abort();
         sockets
             .get_mut::<tcp::Socket>(handles[0])
-            .listen(HTTP_PORT)
+            .listen(endpoint)
             .unwrap();
 
         let mut guard = Guard::new();
@@ -534,7 +558,7 @@ mod tests {
                 if suspended[index] {
                     sockets
                         .get_mut::<tcp::Socket>(*handle)
-                        .listen(HTTP_PORT)
+                        .listen(endpoint)
                         .unwrap();
                 }
             }

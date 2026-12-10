@@ -79,8 +79,9 @@ bytes return 431.
 
 The server accepts HTTP/1.0 and HTTP/1.1, sends Content-Length, and closes each
 connection after one response. HTTP/1.1 requires one nonempty Host header.
-There are four connection slots with fixed buffers. Partial requests have an
-absolute 5-second deadline; stalled sends or closes time out after 10 seconds.
+Each interface has four HTTP slots bound to its configured unicast IPv4 address.
+Each established connection gets its own 5-second request deadline. Stalled
+sends or closes time out after 10 seconds.
 The network service applies additional admission and lifetime limits below.
 Request bodies, chunked transfer, persistent connections, and TLS are unsupported.
 
@@ -135,7 +136,7 @@ passing another handle or syscall number cannot select another service's role.
 | 3 / 4 | Receive / send | Web; handle, user buffer, length; at most 4096 bytes |
 | 5 / 6 | Close / abort | Web; socket handle |
 | 7 | Listen | Web; handle and port 80 only |
-| 8 | Log | All services; UTF-8, at most 512 bytes per call and 4096 bytes/s per service |
+| 8 | Log | All services. Accepts UTF-8, up to 512 bytes per call and 4096 bytes/s per service. Short writes end at a character boundary. |
 | 9 | Exit | All services; stop the caller and trigger supervised recovery |
 | 10 / 11 | Frame receive / send | Network service; copy from RX / into TX queue |
 | 12 / 13 | Network request / reply | Network service; receive socket RPC / submit its reply |
@@ -277,7 +278,7 @@ a missed heartbeat triggers recovery.
 | --- | --- |
 | Web or network process fault/exit; network RPC timeout | Restart that NIC’s network and web services; clear its pending RPC and frame queues |
 | Driver fault/exit, heartbeat expiry, or source-attributed DMA violation | Disable that NIC’s bus mastering, reset/quiesce it, revoke its DMA mappings, then restart its three services |
-| Device teardown cannot be completed safely | Quarantine that NIC; do not resume its device access |
+| Initial device configuration or teardown fails | Quarantine the affected NIC and retain the diagnostic shell |
 | Global IOMMU failure, fault overflow, or unknown fault source | Quarantine all NICs because isolation cannot be established |
 
 Restart delays back off from **100 ms to 6400 ms** for repeated failures.
@@ -606,7 +607,7 @@ request a fresh `kernel> ` prompt.
 | `pci` or `lspci` | List PCI segment 0 devices, including BDF and vendor/device IDs |
 | `pci net` | List network controllers; QEMU e1000 appears as `8086:100e` |
 | `uptime` | Show elapsed time |
-| `nic` or `nic show` | Show the selected NIC's state, IPv4/prefix, gateway, echo setting, MAC, PCI BDF, and link state |
+| `nic` or `nic show` | Show the selected NIC's state, configuration, PCI address, and link. A quarantined NIC also reports its hardware teardown outcome and any failed stages. |
 | `nic list` | List e1000 adapters, their independent states, and the console selection |
 | `nic select ethN` | Choose the adapter to configure; all other adapters keep running |
 | `nic set ADDRESS/PREFIX GATEWAY\|none [echo on\|off]` | Apply a static network configuration to the selected adapter |
@@ -768,6 +769,9 @@ Delete erase input; CR, LF, and CRLF submit a line. An overlong line is rejected
 input. The shell remains available when networking refuses startup, so PCI
 inspection does not depend on a running NIC or web service. Asynchronous service
 logs wait between complete console responses so they cannot split exported JSON.
+The kernel prefixes each service record with its interface and role, such as
+`[eth0 web]`. A newline ends the record. Other control bytes and non-ASCII
+bytes appear as `\xhh`, and a literal backslash is doubled.
 Log storage and line lengths are bounded; dropped or truncated logs have visible
 markers, and continuous logging yields to console input.
 

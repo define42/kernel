@@ -22,7 +22,7 @@ use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet, SocketStorage};
 use smoltcp::phy::{self, DeviceCapabilities, Medium};
 use smoltcp::socket::tcp;
 use smoltcp::time::{Duration, Instant};
-use smoltcp::wire::{EthernetAddress, IpCidr, Ipv4Address};
+use smoltcp::wire::{EthernetAddress, IpCidr, IpListenEndpoint, Ipv4Address};
 
 use network_config::NetworkConfig;
 
@@ -30,6 +30,11 @@ const FRAME_SIZE: usize = 1514;
 const ECHO_BUFFER_SIZE: usize = 16 * 1024;
 const ECHO_PORT: u16 = 1234;
 const RPC_BATCH: usize = 8;
+
+struct HttpSockets {
+    handles: [SocketHandle; abi::SOCKET_COUNT],
+    endpoint: IpListenEndpoint,
+}
 
 struct Buffers {
     echo_receive: [u8; ECHO_BUFFER_SIZE],
@@ -169,10 +174,11 @@ pub extern "C" fn _start(mode: u64, _seed: u64, _iterations: u64) -> ! {
             Err(error) => panic!("network MAC unavailable: {error}"),
         }
     };
+    let address = Ipv4Address::from(network.address);
     let mut device = EthernetDevice {
         receive_buffer: [0; FRAME_SIZE],
         pending_receive: None,
-        guard: abuse::Guard::for_address(Ipv4Address::from(network.address)),
+        guard: abuse::Guard::for_address(address),
     };
     let mut config = Config::new(mac.into());
     config.random_seed = seed;
@@ -183,10 +189,7 @@ pub extern "C" fn _start(mode: u64, _seed: u64, _iterations: u64) -> ! {
     );
     interface.update_ip_addrs(|addresses| {
         addresses
-            .push(IpCidr::new(
-                Ipv4Address::from(network.address).into(),
-                network.prefix,
-            ))
+            .push(IpCidr::new(address.into(), network.prefix))
             .unwrap();
     });
     if let Some(gateway) = network.gateway {
@@ -213,7 +216,10 @@ pub extern "C" fn _start(mode: u64, _seed: u64, _iterations: u64) -> ! {
     } else {
         None
     };
-    let mut handles = [SocketHandle::default(); abi::SOCKET_COUNT];
+    let mut http = HttpSockets {
+        handles: [SocketHandle::default(); abi::SOCKET_COUNT],
+        endpoint: abuse::http_endpoint(address),
+    };
     for (index, (receive, transmit)) in buffers
         .http_receive
         .iter_mut()
@@ -225,7 +231,7 @@ pub extern "C" fn _start(mode: u64, _seed: u64, _iterations: u64) -> ! {
             tcp::SocketBuffer::new(&mut transmit[..]),
         );
         socket.set_timeout(Some(Duration::from_secs(10)));
-        handles[index] = sockets.add(socket);
+        http.handles[index] = sockets.add(socket);
     }
     let mut echo_buffer = [0; 2048];
     let mut request = abi::Request {
@@ -249,7 +255,6 @@ pub extern "C" fn _start(mode: u64, _seed: u64, _iterations: u64) -> ! {
         ReplyProbe::Disabled
     };
 
-    let address = Ipv4Address::from(network.address);
     match network.gateway {
         Some(gateway) => writeln!(
             Logger,
@@ -278,14 +283,14 @@ pub extern "C" fn _start(mode: u64, _seed: u64, _iterations: u64) -> ! {
         announcements.poll(now.total_millis(), net_syscall::send_frame);
         device
             .guard
-            .expire(&mut sockets, &handles, now.total_millis());
+            .expire(&mut sockets, &http.handles, now.total_millis());
         interface.poll_maintenance(now);
         let existing_http = device.prepare(now);
         let mut suspended = [false; abi::SOCKET_COUNT];
         if existing_http {
             // Preserve active-tuple priority over earlier free listeners.
             // RPCs are handled only after all listeners are restored.
-            for (index, handle) in handles.iter().enumerate() {
+            for (index, handle) in http.handles.iter().enumerate() {
                 let socket = sockets.get_mut::<tcp::Socket>(*handle);
                 if socket.is_listening() {
                     socket.abort();
@@ -294,11 +299,11 @@ pub extern "C" fn _start(mode: u64, _seed: u64, _iterations: u64) -> ! {
             }
         }
         interface.poll_ingress_single(now, &mut device, &mut sockets);
-        for (index, handle) in handles.iter().enumerate() {
+        for (index, handle) in http.handles.iter().enumerate() {
             if suspended[index] {
                 sockets
                     .get_mut::<tcp::Socket>(*handle)
-                    .listen(abi::HTTP_PORT)
+                    .listen(http.endpoint)
                     .unwrap();
             }
         }
@@ -307,7 +312,7 @@ pub extern "C" fn _start(mode: u64, _seed: u64, _iterations: u64) -> ! {
         }
         service_requests(
             &mut sockets,
-            &handles,
+            &http,
             &mut request,
             &mut reply,
             &mut reply_pending,
@@ -495,7 +500,7 @@ enum ReplyProbe {
 
 fn service_requests(
     sockets: &mut SocketSet<'_>,
-    handles: &[SocketHandle; abi::SOCKET_COUNT],
+    http: &HttpSockets,
     request: &mut abi::Request,
     reply: &mut abi::Reply,
     reply_pending: &mut bool,
@@ -526,7 +531,7 @@ fn service_requests(
             Ok(()) => {
                 reply.id = request.id;
                 reply.length = 0;
-                reply.result = handle_request(sockets, handles, request, reply);
+                reply.result = handle_request(sockets, http, request, reply);
                 if matches!(reply_probe, ReplyProbe::Waiting) {
                     check_pending_reply(request, reply);
                     *reply_probe = ReplyProbe::AwaitingAcceptance;
@@ -592,13 +597,13 @@ fn check_pending_reply(request: &abi::Request, reply: &mut abi::Reply) {
 
 fn handle_request(
     sockets: &mut SocketSet<'_>,
-    handles: &[SocketHandle; abi::SOCKET_COUNT],
+    http: &HttpSockets,
     request: &abi::Request,
     reply: &mut abi::Reply,
 ) -> i64 {
     let Some(handle) = usize::try_from(request.handle)
         .ok()
-        .and_then(|index| handles.get(index))
+        .and_then(|index| http.handles.get(index))
     else {
         return abi::EBADF;
     };
@@ -630,7 +635,7 @@ fn handle_request(
         abi::SYS_LISTEN => {
             if request.argument != abi::HTTP_PORT as u64 {
                 abi::EACCES
-            } else if socket.listen(abi::HTTP_PORT).is_ok() {
+            } else if socket.listen(http.endpoint).is_ok() {
                 0
             } else {
                 abi::EINVAL

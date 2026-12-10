@@ -40,9 +40,9 @@ The console is intentionally bounded and may be unavailable or backpressured.
 `write_all` returns `WouldBlock` when the kernel cannot accept more output.
 `println!` follows Rust's normal behavior of panicking if output fails.
 Applications needing reliable sustained output should handle write errors and
-retry after yielding. Successful writes mean the kernel accepted bytes, not that
-a remote serial terminal has received them. The Rust stdout line buffer is
-flushed by the normal std runtime cleanup.
+retry after yielding. Write counts measure accepted input bytes. The kernel
+labels service output and escapes control bytes for display on the console.
+Normal std runtime cleanup flushes the Rust stdout line buffer.
 
 ## Unsupported operations
 

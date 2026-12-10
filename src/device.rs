@@ -9,6 +9,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::{
     iommu::{Fault, Iommu},
+    nic::Teardown,
     pci,
     time::{Clock, MAX_POLL_ITERATIONS},
     userspace::Process,
@@ -41,6 +42,7 @@ pub struct Device<'a> {
     iommu: Iommu<'a>,
     configured: bool,
     started: bool,
+    teardown: Teardown,
 }
 
 impl<'a> Device<'a> {
@@ -84,6 +86,7 @@ impl<'a> Device<'a> {
                     .expect("inventoried NIC has a DMA domain"),
                 configured: false,
                 started: false,
+                teardown: Teardown::default(),
             })
         }))
     }
@@ -110,6 +113,7 @@ impl<'a> Device<'a> {
             process.map_device(MMIO_VIRTUAL, self.mmio as u64, BAR_LENGTH, true)?;
             process.map_device(DMA_VIRTUAL, pool as u64, DMA_LENGTH, false)?;
         }
+        self.teardown = Teardown::default();
         self.configured = true;
         Ok(())
     }
@@ -142,22 +146,52 @@ impl<'a> Device<'a> {
         self.function.disable_bus_master();
         self.started = false;
         if self.function.bus_master_enabled() {
+            self.teardown.disable_failed = true;
+            self.teardown.confirmed = false;
             return Err("PCI bus mastering could not be disabled");
         }
         Ok(())
     }
 
-    pub fn stop(&mut self) -> Result<(), &'static str> {
+    pub fn stop(&mut self, mut report: impl FnMut(&str, &'static str)) -> Result<(), &'static str> {
         let block_result = self.block_dma();
         self.configured = false;
         // Always revoke, including if reset fails. The pool remains pinned even
         // on failure; callers must fail closed instead of resuming the driver.
         let reset_result = reset(self.mmio, self.clock);
         let revoke_result = self.iommu.revoke();
-        if self.function.bus_master_enabled() {
-            return Err("PCI DMA remains enabled during teardown");
+        let disabled = if self.function.bus_master_enabled() {
+            Err("PCI DMA remains enabled during teardown")
+        } else {
+            Ok(())
+        };
+        self.teardown.reset_failed |= reset_result.is_err();
+        self.teardown.revoke_failed |= revoke_result.is_err();
+        self.teardown.readback_failed |= disabled.is_err();
+        self.teardown.confirmed = block_result.is_ok()
+            && reset_result.is_ok()
+            && revoke_result.is_ok()
+            && disabled.is_ok();
+        // Finish all teardown attempts before reporting any failure. A failed
+        // reset must not hide a failed DMA drain or skip its diagnostic.
+        for (stage, result) in [
+            ("bus-master disable", block_result),
+            ("device reset", reset_result),
+            ("VT-d revocation", revoke_result),
+            ("bus-master readback", disabled),
+        ] {
+            if let Err(error) = result {
+                report(stage, error);
+            }
         }
-        block_result.and(reset_result).and(revoke_result)
+        disabled
+            .and(block_result)
+            .and(reset_result)
+            .and(revoke_result)
+    }
+
+    pub fn teardown(&self) -> Teardown {
+        self.teardown
     }
 
     pub fn iova(&self) -> u64 {

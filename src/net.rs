@@ -1,7 +1,7 @@
 //! Scheduling and bounded IPC only: all Ethernet/TCP/HTTP processing is ring 3.
 use crate::{
     abi, arch,
-    console::Console,
+    console::{Console, Source},
     device::Device,
     network_config::{CONFIG, NetworkConfig},
     nic,
@@ -335,8 +335,8 @@ pub fn run(console: &mut Console) -> ! {
     let mut groups: [Option<Group<'_>>; nic::MAX_INTERFACES] =
         [const { None }; nic::MAX_INTERFACES];
     for (index, device) in devices.into_iter().enumerate() {
-        let Some(mut device) = device else { continue };
-        let mut tasks = core::array::from_fn(|role| Task {
+        let Some(device) = device else { continue };
+        let tasks = core::array::from_fn(|role| Task {
             process: Process::load_slot(IMAGES[role], index * 3 + role).expect("load service ELF"),
             state: State::Runnable,
             failures: 0,
@@ -344,17 +344,51 @@ pub fn run(console: &mut Console) -> ! {
             log_bytes: 0,
             last_yield: 0,
         });
-        device
-            .configure(&mut tasks[DRIVER].process)
-            .expect("configure isolated NIC");
-        driver_context(&mut tasks[DRIVER].process, &device, None);
         groups[index] = Some(Group {
             tasks,
             broker: Broker::new(),
             device,
         });
     }
+    userspace::activate_kernel();
+    // SAFETY: single scheduler/CPU with IF clear; queues are supervisor-only.
+    let all_channels = unsafe { &mut *core::ptr::addr_of_mut!(CHANNELS) };
+    let mut global_quarantine = false;
+    for (index, group) in groups.iter_mut().enumerate() {
+        let Some(group) = group else { continue };
+        if group.device.global_faulted() {
+            global_quarantine = true;
+            break;
+        }
+        let driver = &mut group.tasks[DRIVER].process;
+        if let Err(error) = group.device.configure(driver) {
+            report_device_error(console, group.device.bdf(), "startup configuration", error);
+            if group.device.global_faulted() {
+                global_quarantine = true;
+                break;
+            }
+            let _ = stop_device(&mut group.device, console);
+            quarantine(
+                &mut group.tasks,
+                &mut group.broker,
+                &mut all_channels[index],
+            );
+            if group.device.global_faulted() {
+                global_quarantine = true;
+                break;
+            }
+        } else {
+            driver_context(driver, &group.device, None);
+        }
+    }
+    if global_quarantine {
+        quarantine_all(&mut groups, all_channels, console);
+    }
     #[cfg(feature = "isolation-test")]
+    if groups
+        .iter()
+        .flatten()
+        .all(|group| !group.broker.quarantined)
     {
         let first = groups[0].as_mut().expect("first interface");
         let [web, network, driver] = &mut first.tasks;
@@ -364,7 +398,7 @@ pub fn run(console: &mut Console) -> ! {
             "Process address-space and SIMD isolation checks passed."
         )
         .ok();
-        first.device.stop().expect("stop device for mapping probe");
+        stop_device(&mut first.device, console).expect("stop device for mapping probe");
         // SAFETY: all services are stopped and this device's DMA revoke completed.
         unsafe { userspace::check_device_unmapping(&mut driver.process) };
         first
@@ -404,8 +438,6 @@ pub fn run(console: &mut Console) -> ! {
         "Isolation: three address spaces per NIC; private IPC and VT-d DMA domains"
     )
     .ok();
-    // SAFETY: single scheduler/CPU with IF clear; queues are supervisor-only.
-    let all_channels = unsafe { &mut *core::ptr::addr_of_mut!(CHANNELS) };
     #[cfg(feature = "fuzz-test")]
     let (mut fuzz_calls, mut fuzz_preemptions) = (0u64, 0u64);
     #[cfg(feature = "fuzz-test")]
@@ -455,7 +487,6 @@ pub fn run(console: &mut Console) -> ! {
         }
     }
     let mut selected = 0;
-    let mut global_quarantine = false;
     #[cfg(feature = "isolation-test")]
     // SAFETY: mapped supervisor text. Volatile reads verify that forbidden
     // NIC writes did not alter the actual target bytes despite CPU caching.
@@ -468,23 +499,8 @@ pub fn run(console: &mut Console) -> ! {
                 .flatten()
                 .any(|group| group.device.global_faulted())
         {
-            // Block every requester before any per-NIC reset/drain can wait.
-            for group in groups.iter_mut().flatten() {
-                if let Err(error) = group.device.block_dma() {
-                    writeln!(console, "Shared failure: {error}").ok();
-                }
-            }
-            for (index, group) in groups.iter_mut().enumerate() {
-                let Some(group) = group else { continue };
-                let _ = group.device.stop();
-                quarantine(
-                    &mut group.tasks,
-                    &mut group.broker,
-                    &mut all_channels[index],
-                );
-            }
+            quarantine_all(&mut groups, all_channels, console);
             global_quarantine = true;
-            writeln!(console, "All NICs quarantined after shared VT-d failure.").ok();
         }
         for index in 0..nic::MAX_INTERFACES {
             // No administrative mutation may follow a shared unit failure.
@@ -509,7 +525,13 @@ pub fn run(console: &mut Console) -> ! {
                         Err("Unknown interface; use nic list.")
                     }
                 } else if let nic::Action::Setup(setup) = action {
-                    apply_setup(&setup, &mut groups, all_channels, clock.now_millis())
+                    apply_setup(
+                        &setup,
+                        &mut groups,
+                        all_channels,
+                        clock.now_millis(),
+                        console,
+                    )
                 } else {
                     let group = groups[selected].as_mut().expect("selected interface");
                     apply_nic(
@@ -519,6 +541,7 @@ pub fn run(console: &mut Console) -> ! {
                         &mut all_channels[selected],
                         &mut group.device,
                         clock.now_millis(),
+                        console,
                     )
                 };
                 shell.complete_nic(result);
@@ -633,13 +656,17 @@ pub fn run(console: &mut Console) -> ! {
                     }
                     if slot == DRIVER {
                         if let Err(error) = device.configure(&mut tasks[slot].process) {
-                            let _ = device.stop();
-                            quarantine(tasks, broker, channels);
-                            writeln!(
+                            report_device_error(
                                 console,
-                                "Networking quarantined after device setup failure: {error}"
-                            )
-                            .ok();
+                                device.bdf(),
+                                "restart configuration",
+                                error,
+                            );
+                            if device.global_faulted() {
+                                continue 'schedule;
+                            }
+                            let _ = stop_device(device, console);
+                            quarantine(tasks, broker, channels);
                             continue;
                         }
                         driver_context(&mut tasks[slot].process, device, broker.configured_mac);
@@ -865,6 +892,10 @@ fn dispatch(
     console: &mut Console,
 ) -> i64 {
     let c = tasks[slot].process.context;
+    let source = Source {
+        interface: tasks[slot].process.interface_index(),
+        role: NAMES[slot],
+    };
     let (a, b, d) = (c.rdi, c.rsi, c.rdx);
     match c.rax {
         abi::SYS_POLL => {
@@ -903,7 +934,7 @@ fn dispatch(
             if length == 0 {
                 return abi::EAGAIN;
             }
-            match console.write_user_bytes(&buffer[..length]) {
+            match console.write_user_bytes(source, &buffer[..length]) {
                 Ok(0) => abi::EAGAIN,
                 Ok(count) => {
                     task.log_bytes += count;
@@ -934,11 +965,14 @@ fn dispatch(
                 return abi::EFAULT;
             }
             match core::str::from_utf8(&buffer[..b as usize]) {
-                Ok(message) => {
-                    task.log_bytes += b as usize;
-                    console.write_str(message).ok();
-                    b as i64
-                }
+                Ok(message) => match console.write_user_text(source, message) {
+                    Ok(0) if b != 0 => abi::EAGAIN,
+                    Ok(count) => {
+                        task.log_bytes += count;
+                        count as i64
+                    }
+                    Err(()) => abi::EIO,
+                },
                 Err(_) => abi::EINVAL,
             }
         }
@@ -1079,8 +1113,50 @@ fn nic_status(groups: &[Option<Group<'_>>; nic::MAX_INTERFACES], selected: usize
         state: group_state(group),
         mac: group.broker.mac,
         bdf: Some(group.device.bdf()),
-        link_up: Some(group.device.link_up()),
+        link_up: (!group.broker.quarantined).then(|| group.device.link_up()),
+        teardown: group.broker.quarantined.then(|| group.device.teardown()),
     }
+}
+
+fn report_device_error(
+    console: &mut Console,
+    (bus, slot, function): (u8, u8, u8),
+    stage: &str,
+    error: &str,
+) {
+    writeln!(
+        console,
+        "NIC {bus:02x}:{slot:02x}.{function} {stage} failed: {error}"
+    )
+    .ok();
+}
+
+fn block_device(device: &mut Device<'_>, console: &mut Console) -> Result<(), &'static str> {
+    device.block_dma().inspect_err(|error| {
+        report_device_error(console, device.bdf(), "bus-master disable", error);
+    })
+}
+
+fn stop_device(device: &mut Device<'_>, console: &mut Console) -> Result<(), &'static str> {
+    let bdf = device.bdf();
+    device.stop(|stage, error| report_device_error(console, bdf, stage, error))
+}
+
+fn quarantine_all(
+    groups: &mut [Option<Group<'_>>; nic::MAX_INTERFACES],
+    channels: &mut [Channels; nic::MAX_INTERFACES],
+    console: &mut Console,
+) {
+    // Block every requester before any per-NIC reset/drain can wait.
+    for group in groups.iter_mut().flatten() {
+        let _ = block_device(&mut group.device, console);
+    }
+    for (index, group) in groups.iter_mut().enumerate() {
+        let Some(group) = group else { continue };
+        let _ = stop_device(&mut group.device, console);
+        quarantine(&mut group.tasks, &mut group.broker, &mut channels[index]);
+    }
+    writeln!(console, "All NICs quarantined after shared VT-d failure.").ok();
 }
 
 fn quarantine(tasks: &mut [Task; 3], broker: &mut Broker, channels: &mut Channels) {
@@ -1103,6 +1179,7 @@ fn apply_setup(
     groups: &mut [Option<Group<'_>>; nic::MAX_INTERFACES],
     channels: &mut [Channels; nic::MAX_INTERFACES],
     now: i64,
+    console: &mut Console,
 ) -> Result<&'static str, &'static str> {
     let snapshot = nic_status(groups, 0);
     let plan = crate::setup_plan::prepare(request, &snapshot)?;
@@ -1125,7 +1202,9 @@ fn apply_setup(
         group.broker.admin_up = false;
         channels[index].rx.clear();
         channels[index].tx.clear();
-        if snapshot.interfaces[index].unwrap().enabled && group.device.block_dma().is_err() {
+        if snapshot.interfaces[index].unwrap().enabled
+            && block_device(&mut group.device, console).is_err()
+        {
             failed = true;
         }
     }
@@ -1134,7 +1213,7 @@ fn apply_setup(
         if target.is_none() || !snapshot.interfaces[index].unwrap().enabled {
             continue;
         }
-        if groups[index].as_mut().unwrap().device.stop().is_err() {
+        if stop_device(&mut groups[index].as_mut().unwrap().device, console).is_err() {
             failed = true;
         }
         if !shared_failed
@@ -1146,7 +1225,7 @@ fn apply_setup(
             // A shared-unit failure cannot wait for the remaining resets before
             // stopping unlisted peers. The outer scheduler quarantines all.
             for group in groups.iter_mut().flatten() {
-                let _ = group.device.block_dma();
+                let _ = block_device(&mut group.device, console);
             }
             shared_failed = true;
             failed = true;
@@ -1188,6 +1267,7 @@ fn apply_nic(
     channels: &mut Channels,
     device: &mut Device<'_>,
     now: i64,
+    console: &mut Console,
 ) -> Result<&'static str, &'static str> {
     if let nic::Action::Set(config) = action {
         // Action is kernel-owned, but validate public fields again at this
@@ -1221,7 +1301,7 @@ fn apply_nic(
     broker.admin_up = false;
     channels.rx.clear();
     channels.tx.clear();
-    if let Err(error) = device.stop() {
+    if let Err(error) = stop_device(device, console) {
         quarantine(tasks, broker, channels);
         return Err(error);
     }
@@ -1265,7 +1345,7 @@ fn restart_group(
     let delay = 100 * (1i64 << tasks[failed].failures.min(6));
     tasks[failed].failures = tasks[failed].failures.saturating_add(1);
     if failed == DRIVER {
-        if let Err(error) = device.stop() {
+        if let Err(error) = stop_device(device, console) {
             quarantine(tasks, broker, channels);
             writeln!(
                 console,

@@ -6,6 +6,29 @@ const LONG_LINE: &[u8] = b"\r\n[serial log line truncated]\r\n";
 const PARTIAL_LINE: &[u8] = b"\r\n[serial log fragment ended]\r\n";
 const OVERFLOW: &[u8] = b"\r\n[serial log overflow; output dropped]\r\n";
 
+// Only the kernel scheduler supplies these labels (at most eight NICs).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Source {
+    pub interface: usize,
+    pub role: &'static str,
+}
+
+struct Fragment {
+    bytes: [u8; 40],
+    len: usize,
+}
+
+impl Fragment {
+    fn extend(&mut self, bytes: &[u8]) {
+        self.bytes[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+    }
+
+    fn bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
 pub struct Logs {
     bytes: [u8; CAPACITY],
     head: usize,
@@ -13,6 +36,7 @@ pub struct Logs {
     overflow: bool,
     line_length: usize,
     discard_line: bool,
+    source: Option<Source>,
 }
 impl Logs {
     pub const fn new() -> Self {
@@ -23,6 +47,7 @@ impl Logs {
             overflow: false,
             line_length: 0,
             discard_line: false,
+            source: None,
         }
     }
 
@@ -51,37 +76,81 @@ impl Logs {
         self.push_raw(byte);
     }
 
-    /// Accept one byte from stdout/stderr without dropping any accepted data.
-    /// Newlines use the console's CRLF convention. Unlike legacy best-effort
-    /// logs, a long stream starts another visibly delimited fragment instead
-    /// of losing its suffix, and a full queue reports backpressure.
-    pub fn try_push_console(&mut self, byte: u8) -> bool {
+    /// Keep a kernel message separate from an unfinished service record.
+    pub fn finish_service_line(&mut self) -> bool {
+        if self.source.take().is_none() {
+            return false;
+        }
+        self.marker(b"\r\n");
+        self.line_length = 0;
+        true
+    }
+
+    /// One input unit is a single byte for stdout/stderr or a complete UTF-8
+    /// scalar for SYS_LOG, so a retry always begins at a valid input boundary.
+    /// On backpressure neither the queue nor its attribution state changes.
+    pub fn try_push_service(&mut self, source: Source, unit: &[u8]) -> bool {
+        debug_assert!((1..=4).contains(&unit.len()));
         if self.overflow {
             return false;
         }
-        let fragment = !self.discard_line && self.line_length == MAX_LINE && byte != b'\n';
-        let needed = usize::from(byte == b'\n') + 1 + if fragment { PARTIAL_LINE.len() } else { 0 };
-        if needed > CAPACITY - self.length {
+        let mut encoded = Fragment {
+            bytes: [0; 40],
+            len: 0,
+        };
+        let newline = unit == b"\n";
+        for &byte in unit {
+            match byte {
+                b'\n' => encoded.extend(b"\r\n"),
+                b'\\' => encoded.extend(b"\\\\"),
+                b' '..=b'~' => encoded.extend(&[byte]),
+                _ => {
+                    let hex = b"0123456789abcdef";
+                    encoded.extend(&[
+                        b'\\',
+                        b'x',
+                        hex[(byte >> 4) as usize],
+                        hex[(byte & 15) as usize],
+                    ]);
+                }
+            }
+        }
+        let mut fragment = Fragment {
+            bytes: [0; 40],
+            len: 0,
+        };
+        let mut line_length = self.line_length;
+        if self.source != Some(source) || (!newline && line_length + encoded.len > MAX_LINE) {
+            if line_length != 0 {
+                fragment.extend(b"\r\n");
+            }
+            let label_start = fragment.len;
+            fragment.extend(b"[eth");
+            fragment.extend(&[b'0' + source.interface as u8, b' ']);
+            fragment.extend(source.role.as_bytes());
+            fragment.extend(b"] ");
+            line_length = fragment.len - label_start;
+        }
+        fragment.extend(encoded.bytes());
+        if fragment.len > CAPACITY - self.length {
             return false;
         }
-        // A previous best-effort line may have been truncated, or peek() may
-        // have closed an idle fragment. Its marker already delimited the loss;
-        // this strict write is a new fragment and must never inherit discard.
-        if self.discard_line || fragment {
-            self.line_length = 0;
-            self.discard_line = false;
-        }
-        if fragment {
-            self.marker(PARTIAL_LINE);
-        }
-        if byte == b'\n' {
-            self.push_raw(b'\r');
+        self.marker(fragment.bytes());
+        self.discard_line = false;
+        if newline {
+            self.source = None;
             self.line_length = 0;
         } else {
-            self.line_length += 1;
+            self.source = Some(source);
+            self.line_length = line_length + encoded.len;
         }
-        self.push_raw(byte);
         true
+    }
+
+    /// Direct UART mode drains actual bytes without closing a partial line
+    /// between the individual writes made by Rust's formatting machinery.
+    pub fn buffered(&self) -> Option<u8> {
+        (self.length != 0).then(|| self.bytes[self.head])
     }
 
     fn push_raw(&mut self, byte: u8) {
@@ -112,15 +181,17 @@ impl Logs {
             self.overflow = false;
             self.line_length = 0;
             self.discard_line = false;
+            self.source = None;
             self.marker(OVERFLOW);
         } else if self.length == 0 && self.line_length != 0 {
             // A writer that stops without a newline must not indefinitely own
             // framing. Close the fragment, then ignore its unfinished suffix.
             self.line_length = 0;
             self.discard_line = true;
+            self.source = None;
             self.marker(PARTIAL_LINE);
         }
-        (self.length != 0).then(|| self.bytes[self.head])
+        self.buffered()
     }
 
     pub fn pop(&mut self) {
@@ -144,120 +215,130 @@ mod tests {
         bytes
     }
 
-    #[test]
-    fn strict_console_preserves_invalid_utf8_and_nul() {
-        let mut logs = Logs::new();
-        for byte in [0xff, 0, 0xc3, b'(', b'\n'] {
-            assert!(logs.try_push_console(byte));
+    const WEB: Source = Source {
+        interface: 0,
+        role: "web",
+    };
+    const NET: Source = Source {
+        interface: 1,
+        role: "network",
+    };
+
+    fn write(logs: &mut Logs, source: Source, bytes: &[u8]) {
+        for &byte in bytes {
+            assert!(logs.try_push_service(source, &[byte]));
         }
-        assert_eq!(drain(&mut logs), [0xff, 0, 0xc3, b'(', b'\r', b'\n']);
-        assert!(logs.is_empty());
     }
 
     #[test]
-    fn strict_console_full_queue_reports_backpressure_without_loss() {
+    fn service_controls_and_non_ascii_are_escaped_on_each_labelled_line() {
         let mut logs = Logs::new();
-        for _ in 0..CAPACITY / 2 {
-            assert!(logs.try_push_console(b'\n'));
-        }
-        assert!(!logs.try_push_console(b'x'));
-        assert!(!logs.try_push_console(b'\n'));
-        assert!(
-            !logs.overflow,
-            "a refused write must not mark accepted data lost"
+        write(&mut logs, WEB, b"one\x1b\r\n\xff\x00\\two\n");
+        assert_eq!(
+            drain(&mut logs),
+            b"[eth0 web] one\\x1b\\x0d\r\n[eth0 web] \\xff\\x00\\\\two\r\n"
         );
-        assert_eq!(drain(&mut logs), b"\r\n".repeat(CAPACITY / 2));
-        assert!(logs.try_push_console(b'y'));
-        assert!(logs.try_push_console(b'\n'));
-        assert_eq!(drain(&mut logs), b"y\r\n");
     }
 
     #[test]
-    fn strict_console_crlf_is_accepted_atomically() {
+    fn fragmented_services_and_kernel_messages_keep_distinct_attribution() {
         let mut logs = Logs::new();
-        for _ in 0..CAPACITY / 2 - 1 {
-            assert!(logs.try_push_console(b'\n'));
+        write(&mut logs, WEB, b"par");
+        write(&mut logs, WEB, b"tial");
+        write(&mut logs, NET, b"peer");
+        assert!(logs.finish_service_line());
+        for &byte in b"kernel" {
+            logs.push(byte);
         }
-        assert!(logs.try_push_console(b'x'));
-        assert!(!logs.try_push_console(b'\n'));
-        assert_eq!(logs.length, CAPACITY - 1);
-        assert_eq!(logs.line_length, 1);
-        assert!(logs.try_push_console(b'y'));
-        let mut expected = b"\r\n".repeat(CAPACITY / 2 - 1);
-        expected.extend_from_slice(b"xy");
-        expected.extend_from_slice(PARTIAL_LINE);
-        assert_eq!(drain(&mut logs), expected);
+        write(&mut logs, NET, b"next\n");
+        assert_eq!(
+            drain(&mut logs),
+            b"[eth0 web] partial\r\n[eth1 network] peer\r\nkernel\r\n[eth1 network] next\r\n"
+        );
     }
 
     #[test]
-    fn strict_console_delimits_long_lines_without_dropping_the_suffix() {
+    fn long_service_records_and_idle_fragments_get_fresh_labels() {
         let mut logs = Logs::new();
-        for _ in 0..MAX_LINE * 2 + 3 {
-            assert!(logs.try_push_console(b'x'));
-        }
-        assert!(logs.try_push_console(b'\n'));
-        let mut expected = vec![b'x'; MAX_LINE];
+        write(&mut logs, WEB, &[b'x'; MAX_LINE]);
+        let output = drain(&mut logs);
+        let mut expected = b"[eth0 web] ".to_vec();
+        expected.resize(MAX_LINE, b'x');
+        expected.extend_from_slice(b"\r\n[eth0 web] ");
+        expected.extend_from_slice(&[b'x'; b"[eth0 web] ".len()]);
         expected.extend_from_slice(PARTIAL_LINE);
-        expected.extend_from_slice(&[b'x'; MAX_LINE]);
-        expected.extend_from_slice(PARTIAL_LINE);
-        expected.extend_from_slice(b"xxx\r\n");
-        assert_eq!(drain(&mut logs), expected);
+        assert_eq!(output, expected);
+        write(&mut logs, WEB, b"end\n");
+        assert_eq!(drain(&mut logs), b"[eth0 web] end\r\n");
     }
 
     #[test]
-    fn strict_console_restarts_after_legacy_discard_and_idle_fragment() {
+    fn backpressure_preserves_complete_labels_escapes_and_newlines() {
         let mut logs = Logs::new();
-        for _ in 0..MAX_LINE + 1 {
-            logs.push(b'x');
-        }
-        assert!(logs.discard_line);
-        assert!(logs.try_push_console(b'y'));
-        assert!(logs.try_push_console(b'\n'));
-        let mut expected = vec![b'x'; MAX_LINE];
-        expected.extend_from_slice(LONG_LINE);
-        expected.extend_from_slice(b"y\r\n");
-        assert_eq!(drain(&mut logs), expected);
-        assert!(logs.try_push_console(b'z'));
-        let mut expected = vec![b'z'];
-        expected.extend_from_slice(PARTIAL_LINE);
-        assert_eq!(drain(&mut logs), expected);
-        assert!(logs.discard_line);
-        assert!(logs.try_push_console(b'q'));
-        assert!(logs.try_push_console(b'\n'));
-        assert_eq!(drain(&mut logs), b"q\r\n");
-    }
-
-    #[test]
-    fn strict_console_waits_for_legacy_overflow_marker() {
-        let mut logs = Logs::new();
-        for _ in 0..CAPACITY + 1 {
+        for _ in 0..CAPACITY - 1 {
             logs.push(b'\n');
         }
-        assert!(!logs.try_push_console(b'x'));
-        let mut expected = vec![b'\n'; CAPACITY];
-        expected.extend_from_slice(OVERFLOW);
-        assert_eq!(drain(&mut logs), expected);
-        assert!(logs.try_push_console(b'x'));
-        assert!(logs.try_push_console(b'\n'));
-        assert_eq!(drain(&mut logs), b"x\r\n");
+        assert!(!logs.try_push_service(WEB, &[0xff]));
+        assert_eq!(drain(&mut logs), vec![b'\n'; CAPACITY - 1]);
+        write(&mut logs, WEB, b"\xff\n");
+        assert_eq!(drain(&mut logs), b"[eth0 web] \\xff\r\n");
     }
 
     #[test]
-    fn strict_console_keeps_bytes_across_ring_wrap() {
+    fn backpressure_at_an_escape_or_newline_preserves_the_open_line() {
         let mut logs = Logs::new();
-        for round in 0u8..200 {
-            let mut expected = Vec::new();
-            for _ in 0..20 {
-                for _ in 0..31 {
-                    // Exclude newline so each fragment's expected framing is
-                    // independent of the arbitrary non-UTF-8 payload byte.
-                    let byte = if round == b'\n' { 0xff } else { round };
-                    assert!(logs.try_push_console(byte));
-                    expected.push(byte);
-                }
-                assert!(logs.try_push_console(b'\n'));
-                expected.extend_from_slice(b"\r\n");
+        // Leave one free slot after an attributed printable byte.
+        for _ in 0..CAPACITY - b"[eth0 web] x".len() - 1 {
+            logs.push(b'\n');
+        }
+        write(&mut logs, WEB, b"x");
+        assert!(!logs.try_push_service(WEB, &[0x7f]));
+        assert!(!logs.try_push_service(WEB, b"\n"));
+        for _ in 0..4 {
+            logs.pop();
+        }
+        write(&mut logs, WEB, &[0x7f]);
+        assert!(!logs.try_push_service(WEB, b"\n"));
+        logs.pop();
+        write(&mut logs, WEB, b"\n");
+        assert!(drain(&mut logs).ends_with(b"[eth0 web] x\\x7f\r\n"));
+    }
+
+    #[test]
+    fn short_utf8_logs_can_resume_at_the_next_character() {
+        let mut logs = Logs::new();
+        // Five free slots could hold the first escaped byte of this four-byte
+        // scalar. The text syscall must leave the entire scalar unaccepted.
+        for _ in 0..CAPACITY - b"[eth0 web] x".len() - 5 {
+            logs.push(b'\n');
+        }
+        write(&mut logs, WEB, b"x");
+        let character = "🙂".as_bytes();
+        assert!(!logs.try_push_service(WEB, character));
+        for _ in 0..16 {
+            logs.pop();
+        }
+        assert!(logs.try_push_service(WEB, character));
+        write(&mut logs, WEB, b"\n");
+        assert!(drain(&mut logs).ends_with(b"[eth0 web] x\\xf0\\x9f\\x99\\x82\r\n"));
+    }
+
+    #[test]
+    fn all_service_bytes_have_an_unambiguous_printable_representation() {
+        let mut logs = Logs::new();
+        for byte in 0..=u8::MAX {
+            write(&mut logs, WEB, &[byte]);
+            let mut expected = b"[eth0 web] ".to_vec();
+            match byte {
+                b'\n' => {}
+                b'\\' => expected.extend_from_slice(b"\\\\"),
+                b' '..=b'~' => expected.push(byte),
+                _ => expected.extend_from_slice(format!("\\x{byte:02x}").as_bytes()),
             }
+            if byte != b'\n' {
+                write(&mut logs, WEB, b"\n");
+            }
+            expected.extend_from_slice(b"\r\n");
             assert_eq!(drain(&mut logs), expected);
         }
     }
